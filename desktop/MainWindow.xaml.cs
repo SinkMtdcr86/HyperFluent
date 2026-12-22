@@ -396,6 +396,7 @@ public sealed partial class MainWindow : Window
                 "XiaomiService" => "管家服务", "micont_service" => "互联服务", "MAFSvr" => "设备框架",
                 "DistributedService" => "设备协同", "dist_service" => "分布式文件", "handoff_service" => "应用接力",
                 "MiService" => "小米账号服务",
+                "MiDeviceService" => "小米设备服务",
                 "MiPlayCastService" => "无线投屏", _ => service
             };
             string status = state switch
@@ -419,14 +420,14 @@ public sealed partial class MainWindow : Window
             }
             else if (manager.ManagedRuntime && state is "stopped" or "missing")
                 AddAction(state == "missing" ? "启用" : "启动", "start");
-            if (state is "running" && service != "MiService")
+            if (state is "running" && service is not ("MiService" or "MiDeviceService"))
                 AddAction("停止", "stop");
             if (state is "running" or "stopped" && !manager.LanServices.Contains(service)
                 && (service != "MiService" || manager.LanServices.Count == 0))
                 AddAction("移除", "remove");
             if (manager.StartupModes.TryGetValue(service, out int mode))
                 status += mode switch { 2 => "  ·  自动", 3 => "  ·  手动", 4 => "  ·  禁用", _ => $"  ·  {mode}" };
-            if (service == "MiService" && manager.StartupModes.ContainsKey(service))
+            if (service is "MiService" or "MiDeviceService" && manager.StartupModes.ContainsKey(service))
                 status += "  ·  原厂保护，移除后可能需要重启";
             ServiceRows.Children.Add(Row(title, $"{service}  ·  {status}", controls));
         }

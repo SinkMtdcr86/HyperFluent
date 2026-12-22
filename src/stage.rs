@@ -229,7 +229,12 @@ pub fn deploy_account(
     );
     crate::runtime::verify(profile, root)?;
     let target = root.join("MiService");
-    ensure!(!target.try_exists()?, "账号服务目录已存在");
+    let device_target = target.join("MiDeviceService");
+    let account_exists = target.try_exists()?;
+    ensure!(
+        !account_exists || !device_target.try_exists()?,
+        "账号服务目录已存在"
+    );
     let staging = root.join(format!(".account-{}", std::process::id()));
     fs::create_dir(&staging)?;
     let result = (|| -> Result<()> {
@@ -246,24 +251,44 @@ pub fn deploy_account(
         let (mut setup, _) = crate::trust::open_verified(&staging.join("MiService2_Setup.exe"))?;
         let package = crate::installer::parse_service(profile.service, &mut setup)?;
         let files = staging.join("files");
-        for name in ["main", "vc2015"] {
-            crate::progress::detail(match name {
-                "main" => "解压小米账号服务 MiService",
-                _ => "解压账号服务的 VC++ 运行库",
-            });
-            let archive = package.archives.get(name).context("账号服务缺少必要归档")?;
-            unpack(&mut setup, archive, "service.7z", &files, &[])?;
+        if !account_exists {
+            for name in ["main", "vc2015"] {
+                crate::progress::detail(match name {
+                    "main" => "解压小米账号服务 MiService",
+                    _ => "解压账号服务的 VC++ 运行库",
+                });
+                let archive = package.archives.get(name).context("账号服务缺少必要归档")?;
+                unpack(&mut setup, archive, "service.7z", &files, &[])?;
+            }
+            for member in [
+                "MiService.exe",
+                "MiAccountBroker.exe",
+                "MiAccount.dll",
+                "Account.dll",
+            ] {
+                crate::trust::open_verified(&files.join(member))
+                    .with_context(|| format!("账号组件验证失败 {member}"))?;
+            }
         }
-        for member in [
-            "MiService.exe",
-            "MiAccountBroker.exe",
-            "MiAccount.dll",
-            "Account.dll",
-        ] {
-            crate::trust::open_verified(&files.join(member))
-                .with_context(|| format!("账号组件验证失败 {member}"))?;
+        let device_files = files.join("MiDeviceService");
+        if let Some(archive) = package.archives.get("MiDeviceService") {
+            crate::progress::detail("解压小米设备服务 MiDeviceService");
+            unpack(&mut setup, archive, "MiDeviceService.7z", &device_files, &[])?;
+            if let Some(vc64) = package.archives.get("vc2015_x64") {
+                crate::progress::detail("解压设备服务的 VC++ 运行库");
+                unpack(&mut setup, vc64, "vc2015_x64.7z", &device_files, &[])?;
+            }
+            for member in ["MiDeviceService.exe", "MiDeviceServiceEntry.dll"] {
+                crate::trust::open_verified(&device_files.join(member))
+                    .with_context(|| format!("设备服务组件验证失败 {member}"))?;
+            }
         }
-        fs::rename(files, target)?;
+        if account_exists {
+            ensure!(device_files.is_dir(), "账号服务包缺少 MiDeviceService 组件");
+            fs::rename(device_files, device_target)?;
+        } else {
+            fs::rename(files, target)?;
+        }
         Ok(())
     })();
     fs::remove_dir_all(&staging)?;

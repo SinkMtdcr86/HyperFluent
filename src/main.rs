@@ -86,6 +86,7 @@ fn main() -> Result<()> {
     }
     let with_account =
         matches!(args, [command, _, option, ..] if command == "setup" && option == "--account");
+    let with_device = with_account && services::is_xiaomi_pc() && services::device_service_missing();
     let groups = match args {
         [command, _, groups @ ..] if command == "setup" || command == "setup-drivers" => {
             let groups = if with_account { &groups[1..] } else { groups };
@@ -116,7 +117,12 @@ fn main() -> Result<()> {
         ),
     };
     progress::begin(match args[0].as_str() {
-        "setup" => 5 + 2 * usize::from(with_account) + services::INTERCONNECT.len() + groups.len(),
+        "setup" => {
+            5 + 2 * usize::from(with_account)
+                + usize::from(with_device)
+                + services::INTERCONNECT.len()
+                + groups.len()
+        }
         "setup-drivers" => 3 + groups.len(),
         "deploy" => 5,
         "uninstall-full" => 15 + services::SERVICES.len(),
@@ -158,6 +164,9 @@ fn main() -> Result<()> {
             progress::next("提取并验证小米账号组件");
             stage::deploy_account(profile, &mut file, &installer, &runtime::managed(profile)?)?;
             services::run(profile, "start", &["MiService".to_owned()])?;
+            if with_device {
+                services::run(profile, "start", &["MiDeviceService".to_owned()])?;
+            }
         }
     }
     if matches!(args[0].as_str(), "setup" | "setup-drivers") {

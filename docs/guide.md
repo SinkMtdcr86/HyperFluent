@@ -195,6 +195,7 @@ dotnet build .\cli\HyperFluent.csproj -c Release
 | `dist_service` | `MiSmartShare\dist_service.exe` |
 | `MiPlayCastService` | `MiSmartShare\MiPlayCastService.exe` |
 | `MiService` | `MiService\MiService.exe` |
+| `MiDeviceService` | `MiService\MiDeviceService\MiDeviceService.exe` |
 
 - 前六项是界面的「互联服务」批量操作范围；`MiPlayCastService` 单独管理，独立部署选择协同镜头时按需注册和启动。状态查询区分 `missing`、`external`、`running`、`stopped` 等。
 - 只有服务配置的可执行路径与表中托管路径一致（忽略大小写），才视为 HyperFluent 自有；不一致即 `external`，启停和移除都会拒绝。进程也按完整映像路径核对，其他安装的进程显示为「其他安装」。官方目录下的进程与服务不由本流程管理。

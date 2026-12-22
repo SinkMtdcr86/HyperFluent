@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
 };
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Services::*;
 
 pub mod lan;
@@ -16,6 +17,7 @@ pub mod lan;
 pub(crate) const SERVICES: &[(&str, &str)] = &[
     ("XiaomiService", "XiaomiService.exe"),
     ("MiService", r"MiService\MiService.exe"),
+    ("MiDeviceService", r"MiService\MiDeviceService\MiDeviceService.exe"),
     ("MAFSvr", r"MiSmartShare\MAFSvr.exe"),
     ("micont_service", r"MiSmartShare\micont_service.exe"),
     ("DistributedService", r"MiSmartShare\DistributedService.exe"),
@@ -23,6 +25,10 @@ pub(crate) const SERVICES: &[(&str, &str)] = &[
     ("dist_service", r"MiSmartShare\dist_service.exe"),
     ("MiPlayCastService", r"MiSmartShare\MiPlayCastService.exe"),
 ];
+
+fn is_protected(name: &str) -> bool {
+    matches!(name, "MiService" | "MiDeviceService")
+}
 
 struct Handle(SC_HANDLE);
 
@@ -124,8 +130,8 @@ impl Handle {
 
     fn apply(&self, name: &str, path: &Path, action: &str) -> Result<()> {
         let access = match action {
-            "start" if name == "MiService" => SERVICE_START,
-            "remove" if name == "MiService" => 0x10000,
+            "start" if is_protected(name) => SERVICE_START,
+            "remove" if is_protected(name) => 0x10000,
             "start" => SERVICE_START | SERVICE_CHANGE_CONFIG,
             "automatic" | "manual" => SERVICE_CHANGE_CONFIG,
             "stop" => SERVICE_STOP,
@@ -158,10 +164,10 @@ impl Handle {
         let start_type = service
             .owned_start_type(path)?
             .context("同名服务属于其他安装")?;
-        if name == "MiService" && action == "remove" {
+        if is_protected(name) && action == "remove" {
             return check(unsafe { DeleteService(service.0) });
         }
-        if (installing && name != "MiService") || matches!(action, "automatic" | "manual") {
+        if (installing && !is_protected(name)) || matches!(action, "automatic" | "manual") {
             let mode = if action == "automatic" {
                 SERVICE_AUTO_START
             } else {
@@ -265,7 +271,7 @@ pub fn remove_owned(profile: Profile, root: &Path) -> Result<bool> {
             }
             pending = true;
         }
-        if name == "MiService" && service.state()? != SERVICE_STOPPED {
+        if is_protected(name) && service.state()? != SERVICE_STOPPED {
             pending = true;
         }
     }
@@ -331,6 +337,61 @@ pub fn check_new_account() -> Result<()> {
     Ok(())
 }
 
+fn contains_tm_model(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    for i in 0..bytes.len().saturating_sub(5) {
+        if bytes[i].eq_ignore_ascii_case(&b'T')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'M')
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_digit)
+        {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 6 == bytes.len() || !bytes[i + 6].is_ascii_alphanumeric();
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_xiaomi_pc() -> bool {
+    let subkey = windows_sys::w!(r"HARDWARE\DESCRIPTION\System\BIOS");
+    for value in [
+        windows_sys::w!("BaseBoardProduct"),
+        windows_sys::w!("SystemSKU"),
+        windows_sys::w!("SystemProductName"),
+    ] {
+        let mut buf = [0u16; 256];
+        let mut size = size_of_val(&buf) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey,
+                value,
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status == 0 && size >= 2 {
+            let len = (size as usize / 2).saturating_sub(1);
+            if let Ok(text) = String::from_utf16(&buf[..len])
+                && contains_tm_model(&text)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn device_service_missing() -> bool {
+    connect()
+        .and_then(|manager| manager.open("MiDeviceService", 0))
+        .is_ok_and(|service| service.is_none())
+}
+
 pub fn start_interconnect(profile: Profile) -> Result<()> {
     run(profile, "start", &INTERCONNECT.map(str::to_owned))
 }
@@ -353,8 +414,8 @@ pub fn run(profile: Profile, action: &str, targets: &[String]) -> Result<()> {
         for &(name, member) in SERVICES {
             if targets.iter().any(|target| target == name) {
                 ensure!(
-                    name != "MiService" || matches!(action, "start" | "remove"),
-                    "MiService 由原厂保护，只支持启动和移除注册"
+                    !is_protected(name) || matches!(action, "start" | "remove"),
+                    "{name} 由原厂保护，只支持启动和移除注册"
                 );
                 let path = root.join(member);
                 if let Some(service) = manager.open(name, 0)? {
@@ -412,4 +473,19 @@ pub fn run(profile: Profile, action: &str, targets: &[String]) -> Result<()> {
     }
     println!("{}", json!(results));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_xiaomi_tm_model_codes() {
+        assert!(contains_tm_model("TM2420"));
+        assert!(contains_tm_model("TM2420-65116"));
+        assert!(contains_tm_model("REDMI Book tm2429 Pro"));
+        assert!(!contains_tm_model("21LF"));
+        assert!(!contains_tm_model("ATM2420"));
+        assert!(!contains_tm_model("TM24201"));
+    }
 }

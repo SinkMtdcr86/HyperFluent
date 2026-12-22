@@ -19,6 +19,7 @@ fn log_name(folder: &str, name: &str, account: bool) -> bool {
         r"PCManager\logs\svrc_adapter" => "svrc_adapter_log_",
         r"PCManager\logs\app_side_action" => "app_side_action_log_",
         "MiService" => return account && matches!(name, "miservice.log" | "sso_log.txt"),
+        r"MiDeviceService\log" => return account && name == "MiDeviceService_log.txt",
         r"privacy\log" => {
             return name == "XiaomiHost_log.txt" || account && name == "MiService_log.txt";
         }
@@ -102,6 +103,7 @@ pub fn remove(installed: SystemTime, account: bool) -> Result<bool> {
         r"privacy\log",
         r"AIot\Log",
         "MiService",
+        r"MiDeviceService\log",
     ] {
         pending |= clean_folder(&base, folder, installed, account)?;
     }
