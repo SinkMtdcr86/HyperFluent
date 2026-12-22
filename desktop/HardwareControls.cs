@@ -12,6 +12,72 @@ public sealed partial class MainWindow
     private IHardwarePlugin[] hardware = [];
     private readonly HardwarePluginCatalog pluginCatalog;
     private readonly StackPanel quickHardware = new() { Spacing = 8 };
+    private XiaomiFnKWatcher? fnKWatcher;
+    private long fnKNextAllowed;
+    private int fnKBusy;
+
+    private void UpdateFnKWatcher()
+    {
+        if (Configuring || localView || !manager.Ready || manager.UseOfficialHost || XiaomiModes.DetectModel() == null)
+        {
+            StopFnKWatcher();
+            return;
+        }
+        if (fnKWatcher != null) return;
+        fnKWatcher = XiaomiFnKWatcher.TryStart(OnXiaomiFnKPressed, OnXiaomiModeChanged);
+    }
+
+    private void StopFnKWatcher()
+    {
+        fnKWatcher?.Dispose();
+        fnKWatcher = null;
+    }
+
+    private void OnXiaomiFnKPressed()
+    {
+        if (XiaomiModes.HasOfficialClientProcess()) return;
+        long now = Environment.TickCount64;
+        if (now < Volatile.Read(ref fnKNextAllowed)) return;
+        if (Interlocked.CompareExchange(ref fnKBusy, 1, 0) != 0) return;
+        Volatile.Write(ref fnKNextAllowed, now + 350);
+        if (!DispatcherQueue.TryEnqueue(() => _ = HandleXiaomiFnKAsync()))
+            Volatile.Write(ref fnKBusy, 0);
+    }
+
+    private void OnXiaomiModeChanged()
+    {
+        if (Volatile.Read(ref fnKBusy) != 0) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (HardwareRows.Visibility == Visibility.Visible || quickWindow != null && quickFiles == null)
+                _ = LoadHardware();
+        });
+    }
+
+    private async Task HandleXiaomiFnKAsync()
+    {
+        try
+        {
+            if (Configuring || localView || !manager.Ready || manager.UseOfficialHost) return;
+            if (hardware.OfType<XiaomiModes>().FirstOrDefault() is not { } xiaomi) return;
+            if (await xiaomi.CycleAsync() is { } next)
+            {
+                UpdateShareMode(next);
+                if (HardwareRows.Visibility == Visibility.Visible || quickWindow != null && quickFiles == null)
+                    await LoadHardware();
+            }
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or InvalidDataException
+            or Thrift.TException or OperationCanceledException or JsonException or KeyNotFoundException
+            or FormatException or OverflowException or TimeoutException)
+        {
+            Show($"Fn+K 切换性能档位失败：{error.Message}", InfoBarSeverity.Warning);
+        }
+        finally
+        {
+            Volatile.Write(ref fnKBusy, 0);
+        }
+    }
 
     private async Task<List<(IHardwarePlugin Plugin, HardwareState? State, string? Error)>> ReadHardware(IHardwarePlugin? changed = null)
     {

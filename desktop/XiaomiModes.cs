@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Management;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using HyperFluent.Hardware;
@@ -62,5 +65,71 @@ internal sealed class XiaomiModes(ManagerRuntime manager) : IHardwarePlugin
             throw new InvalidOperationException("当前机型或供电条件不支持该档位。");
         var result = await manager.BusinessAsync("set_workLoad_mode", new { mode = value });
         if (!Flag(result.GetProperty("result"))) throw new InvalidOperationException("原厂服务拒绝切换性能档位。");
+    }
+
+    internal static bool HasOfficialClientProcess()
+    {
+        foreach (string name in new[] { "XiaomiPCManager", "XiaomiPCManager2" })
+        {
+            var running = Process.GetProcessesByName(name);
+            bool any = running.Length > 0;
+            foreach (var process in running) process.Dispose();
+            if (any) return true;
+        }
+        return false;
+    }
+
+    internal async Task<int?> CycleAsync()
+    {
+        var state = await ReadAsync();
+        if (state == null || state.Choices.Count < 2) return null;
+        int index = -1;
+        for (int i = 0; i < state.Choices.Count; i++)
+        {
+            if (state.Choices[i].Value == state.Current)
+            {
+                index = i;
+                break;
+            }
+        }
+        int next = state.Choices[(index + 1) % state.Choices.Count].Value;
+        var result = await manager.BusinessAsync("set_workLoad_mode", new { mode = next });
+        if (!Flag(result.GetProperty("result"))) throw new InvalidOperationException("原厂服务拒绝切换性能档位。");
+        return next;
+    }
+}
+
+internal sealed class XiaomiFnKWatcher : IDisposable
+{
+    private readonly ManagementEventWatcher watcher;
+
+    private XiaomiFnKWatcher(ManagementEventWatcher watcher) => this.watcher = watcher;
+
+    internal static XiaomiFnKWatcher? TryStart(Action onFnKPressed, Action onModeChanged)
+    {
+        try
+        {
+            var scope = new ManagementScope(@"\\.\root\wmi");
+            scope.Connect();
+            var watcher = new ManagementEventWatcher(scope, new WqlEventQuery("SELECT * FROM HID_EVENT20"));
+            watcher.EventArrived += (_, args) =>
+            {
+                if (args.NewEvent.Properties["EventDetail"]?.Value is not byte[] detail || detail.Length < 3) return;
+                if (detail[0] == 0x01 && detail[1] == 0x28 && detail[2] == 0x01) onFnKPressed();
+                else if (detail[0] == 0x01 && detail[1] == 0x16) onModeChanged();
+            };
+            watcher.Start();
+            return new XiaomiFnKWatcher(watcher);
+        }
+        catch (Exception error) when (error is ManagementException or COMException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    public void Dispose()
+    {
+        try { watcher.Stop(); } catch (Exception) { }
+        watcher.Dispose();
     }
 }

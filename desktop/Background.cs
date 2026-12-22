@@ -238,6 +238,7 @@ public sealed partial class MainWindow
             toolClient = null;
             loginWait.Stop();
             osdTimer.Stop();
+            StopFnKWatcher();
             osdWindow?.Close();
             ClearDesktopNotices();
             ClearEarphones();

@@ -340,6 +340,7 @@ public sealed partial class MainWindow : Window
     private void UpdateDashboard()
     {
         UpdateOsd();
+        UpdateFnKWatcher();
         tray.Visible = !Configuring;
         clipboardTray.Visible = !Configuring && ShowClipboardTray;
         PromoteTrayIcons();
