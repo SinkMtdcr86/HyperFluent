@@ -135,7 +135,7 @@ Windows x64 可用 MSI 安装到 `%ProgramFiles%\HyperFluent\App`，从开始菜
 
 ## 环境与构建
 
-需要 Windows x64（项目最低目标为 Windows 10 2004 / 19041）、.NET 10 SDK x64、Rustup 与 MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。`rust-toolchain.toml` 固定 `1.90.0-x86_64-pc-windows-msvc`。部署依赖系统 `C:\Windows\System32\tar.exe` 解开 7z 归档。首次还原 NuGet 包需要网络；Authenticode 吊销检查也可能访问网络。
+需要 Windows x64（项目最低目标为 Windows 10 2004 / 19041）、.NET 10 SDK x64、Rustup 与 MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK。`rust-toolchain.toml` 固定 `1.90.0-x86_64-pc-windows-msvc`。7z 归档解压由 `hyperfluent-core` 内置完成，不依赖系统 `tar.exe` 版本。首次还原 NuGet 包需要网络；Authenticode 吊销检查也可能访问网络。
 
 构建 WinUI 应用（会自动执行 `cargo build --locked --release`，并把 `hyperfluent-core.exe` 复制到输出目录）：
 

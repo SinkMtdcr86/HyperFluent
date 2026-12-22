@@ -3,11 +3,13 @@ use crate::{
     installer::{Archive, Installer},
 };
 use anyhow::{Context, Result, ensure};
+use sevenz_rust2::{Archive as SevenZArchive, ArchiveEntry, BlockDecoder, Password};
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::num::NonZeroUsize;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component as PathComponent, Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -23,31 +25,195 @@ pub fn system_directory() -> Result<PathBuf> {
     )?))
 }
 
+struct SectionReader<'a> {
+    inner: &'a mut File,
+    start: u64,
+    end: u64,
+    pos: u64,
+}
+
+impl<'a> SectionReader<'a> {
+    fn new(inner: &'a mut File, start: u64, size: u64) -> Result<Self> {
+        let end = start.checked_add(size).context("归档边界溢出")?;
+        ensure!(inner.metadata()?.len() >= end, "归档截断");
+        inner.seek(SeekFrom::Start(start))?;
+        Ok(Self {
+            inner,
+            start,
+            end,
+            pos: start,
+        })
+    }
+}
+
+impl Read for SectionReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.end {
+            return Ok(0);
+        }
+        let max = (self.end - self.pos).min(buf.len() as u64) as usize;
+        let read = self.inner.read(&mut buf[..max])?;
+        self.pos += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for SectionReader<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(offset) => i128::from(self.start) + i128::from(offset),
+            SeekFrom::End(offset) => i128::from(self.end) + i128::from(offset),
+            SeekFrom::Current(offset) => i128::from(self.pos) + i128::from(offset),
+        };
+        if target < i128::from(self.start) || target > i128::from(u64::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek position",
+            ));
+        }
+        let target = target as u64;
+        self.inner.seek(SeekFrom::Start(target))?;
+        self.pos = target;
+        Ok(self.pos - self.start)
+    }
+}
+
+fn normalize_member(name: &str) -> String {
+    let normalized = name.replace('\\', "/");
+    normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+fn entry_target(destination: &Path, entry: &ArchiveEntry) -> Result<PathBuf> {
+    ensure!(
+        !entry.has_windows_attributes || entry.windows_attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "归档包含重解析点 {}",
+        entry.name()
+    );
+    let normalized = entry.name().replace('\\', "/");
+    ensure!(
+        !normalized.contains('\0') && !normalized.starts_with('/'),
+        "归档路径无效 {}",
+        entry.name()
+    );
+    let mut target = destination.to_path_buf();
+    let mut has_normal = false;
+    for component in Path::new(&normalized).components() {
+        match component {
+            PathComponent::Normal(part) => {
+                target.push(part);
+                has_normal = true;
+            }
+            PathComponent::CurDir => {}
+            PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_) => {
+                anyhow::bail!("归档路径无效 {}", entry.name());
+            }
+        }
+    }
+    ensure!(has_normal || entry.is_directory, "归档路径无效 {}", entry.name());
+    Ok(target)
+}
+
+fn write_entry(destination: &Path, entry: &ArchiveEntry, reader: &mut dyn Read) -> Result<()> {
+    if entry.is_anti_item {
+        return Ok(());
+    }
+    let target = entry_target(destination, entry)?;
+    if entry.is_directory {
+        fs::create_dir_all(&target)?;
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut output = File::create(&target)?;
+    io::copy(reader, &mut output)?;
+    Ok(())
+}
+
 pub(crate) fn unpack(
     input: &mut File,
     archive: &Archive,
-    packed: &Path,
+    label: &str,
     destination: &Path,
     members: &[String],
 ) -> Result<()> {
-    let tar = system_directory()?.join("tar.exe");
     fs::create_dir_all(destination)?;
-    input.seek(SeekFrom::Start(archive.offset))?;
-    let copied = std::io::copy(
-        &mut input.take(archive.size),
-        &mut File::create_new(packed)?,
-    )?;
-    ensure!(copied == archive.size, "归档截断");
-    let status = Command::new(tar)
-        .arg("-xf")
-        .arg(packed)
-        .arg("-C")
-        .arg(destination)
-        .args(members)
-        .status()
-        .context("无法启动 Windows tar.exe")?;
-    fs::remove_file(packed)?;
-    ensure!(status.success(), "{} 解包失败 {status}", packed.display());
+    let section = SectionReader::new(input, archive.offset, archive.size)?;
+    let mut source = BufReader::new(section);
+    let password = Password::empty();
+    let parsed = SevenZArchive::read(&mut source, &password)
+        .with_context(|| format!("{label} 解包失败"))?;
+    let threads = std::thread::available_parallelism()
+        .unwrap_or(NonZeroUsize::MIN)
+        .get() as u32;
+    let selective = !members.is_empty();
+    let mut remaining: HashSet<String> = members.iter().map(|m| normalize_member(m)).collect();
+
+    for (index, entry) in parsed.files.iter().enumerate() {
+        if parsed.stream_map.file_block_index[index].is_some() {
+            continue;
+        }
+        if selective {
+            let name = normalize_member(entry.name());
+            if !remaining.remove(&name) {
+                continue;
+            }
+        }
+        let mut empty: &[u8] = &[];
+        write_entry(destination, entry, &mut empty)
+            .with_context(|| format!("{label} 解包失败"))?;
+    }
+
+    for block_index in 0..parsed.blocks.len() {
+        if selective && remaining.is_empty() {
+            break;
+        }
+        let decoder = BlockDecoder::new(threads, block_index, &parsed, &password, &mut source);
+        let mut needed = if selective {
+            decoder
+                .entries()
+                .iter()
+                .filter(|entry| remaining.contains(&normalize_member(entry.name())))
+                .count()
+        } else {
+            usize::MAX
+        };
+        if selective && needed == 0 {
+            continue;
+        }
+        let mut failure: Option<anyhow::Error> = None;
+        let result = decoder.for_each_entries(&mut |entry, reader| {
+            let matched = if selective {
+                remaining.remove(&normalize_member(entry.name()))
+            } else {
+                true
+            };
+            if matched {
+                if let Err(err) = write_entry(destination, entry, reader) {
+                    failure = Some(err);
+                    return Ok(false);
+                }
+                if selective {
+                    needed -= 1;
+                    return Ok(needed > 0);
+                }
+            } else if entry.has_stream && entry.size > 0 {
+                io::copy(reader, &mut io::sink())?;
+            }
+            Ok(true)
+        });
+        if let Some(err) = failure {
+            return Err(err).with_context(|| format!("{label} 解包失败"));
+        }
+        result.with_context(|| format!("{label} 解包失败"))?;
+    }
+
+    if let Some(missing) = remaining.iter().next() {
+        anyhow::bail!("{label} 解包失败，缺少 {missing}");
+    }
     Ok(())
 }
 
@@ -73,7 +239,7 @@ pub fn deploy_account(
                 .archives
                 .get("dependences")
                 .context("原包缺少 dependences 归档")?,
-            &staging.join("dep.7z"),
+            "dep.7z",
             &staging,
             &["MiService2_Setup.exe".to_owned()],
         )?;
@@ -86,13 +252,7 @@ pub fn deploy_account(
                 _ => "解压账号服务的 VC++ 运行库",
             });
             let archive = package.archives.get(name).context("账号服务缺少必要归档")?;
-            unpack(
-                &mut setup,
-                archive,
-                &staging.join("service.7z"),
-                &files,
-                &[],
-            )?;
+            unpack(&mut setup, archive, "service.7z", &files, &[])?;
         }
         for member in [
             "MiService.exe",
@@ -131,11 +291,11 @@ pub fn deploy(
                 "main" => "解压小米管家和互联宿主",
                 _ => "解压小米互传右键扩展",
             });
-            let packed = pending.join(format!("{name}.7z"));
+            let label = format!("{name}.7z");
             unpack(
                 input,
                 &installer.archives[name],
-                &packed,
+                &label,
                 &pending.join(directory),
                 &[],
             )?;
@@ -442,12 +602,12 @@ pub fn extract(
             continue;
         }
         let destination = output.join(group[0].directory);
-        let packed = output.join(format!("{name}.7z"));
+        let label = format!("{name}.7z");
         let members: Vec<_> = group
             .iter()
             .map(|item| item.member.replace('\\', "/"))
             .collect();
-        unpack(input, archive, &packed, &destination, &members)?;
+        unpack(input, archive, &label, &destination, &members)?;
         for item in group {
             let path = output.join(&item.path);
             crate::trust::open_verified(&path)
@@ -455,4 +615,124 @@ pub fn extract(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn normalize_member_handles_separators_and_dot_prefix() {
+        assert_eq!(
+            normalize_member(r"MiSmartShare\MiDropShellExt.dll"),
+            "MiSmartShare/MiDropShellExt.dll"
+        );
+        assert_eq!(
+            normalize_member("./XiaomiPCManager.exe"),
+            "XiaomiPCManager.exe"
+        );
+    }
+
+    #[test]
+    fn entry_target_rejects_unsafe_paths_and_reparse_points() {
+        let root = Path::new(r"C:\Temp\dest");
+        for bad in [
+            "../escape.dll",
+            r"a\..\..\escape.dll",
+            "/absolute.dll",
+            r"\absolute.dll",
+            r"C:\Windows\evil.dll",
+            "bad\0name.dll",
+            "",
+        ] {
+            let entry = ArchiveEntry::new_file(bad);
+            assert!(
+                entry_target(root, &entry).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let mut reparse = ArchiveEntry::new_file("ok.dll");
+        reparse.has_windows_attributes = true;
+        reparse.windows_attributes = FILE_ATTRIBUTE_REPARSE_POINT;
+        assert!(entry_target(root, &reparse).is_err());
+
+        let good = ArchiveEntry::new_file("MiSmartShare/MiDropShellExt.dll");
+        assert_eq!(
+            entry_target(root, &good).unwrap(),
+            root.join("MiSmartShare").join("MiDropShellExt.dll")
+        );
+    }
+
+    #[test]
+    fn section_reader_clamps_bounds_and_seeks() {
+        let path = std::env::temp_dir().join(format!(
+            "hyperfluent-section-test-{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(b"HEADER0123456789TRAILER").unwrap();
+        }
+        let mut file = File::open(&path).unwrap();
+        {
+            let mut section = SectionReader::new(&mut file, 6, 10).unwrap();
+            let mut buf = Vec::new();
+            section.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"0123456789");
+
+            assert_eq!(section.seek(SeekFrom::End(-4)).unwrap(), 6);
+            let mut tail = [0u8; 4];
+            section.read_exact(&mut tail).unwrap();
+            assert_eq!(&tail, b"6789");
+
+            assert!(section.seek(SeekFrom::Start(0)).is_ok());
+            assert!(section.seek(SeekFrom::Current(-1)).is_err());
+        }
+        assert!(SectionReader::new(&mut file, 6, 100).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    #[ignore]
+    fn deploy_and_drivers_from_env_installer() {
+        let installer_path = PathBuf::from(
+            std::env::var("HF_TEST_INSTALLER").expect("set HF_TEST_INSTALLER to run this test"),
+        );
+        let (mut file, _) = crate::trust::open_verified(&installer_path).unwrap();
+        let package = crate::installer::parse(&mut file).unwrap();
+        let profile = crate::adapter::profile(&package.manifest.product_version).unwrap();
+
+        let base = std::env::temp_dir().join(format!("hyperfluent-unpack-smoke-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let runtime_dir = base.join(profile.version);
+        deploy(profile, &mut file, &package, &runtime_dir).unwrap();
+        deploy_account(profile, &mut file, &package, &runtime_dir).unwrap();
+
+        let driver_members: Vec<String> = [
+            "MiSmartShare/devcon.exe",
+            "MiSmartShare/Drivers/Bus/XiaomiBusEnumerator.inf",
+            "MiSmartShare/Drivers/HID/VirtualHID.inf",
+            "MiSmartShare/Drivers/Display/VirtualDisplayDriver.inf",
+            "MiSmartShare/Drivers/Audio/VirtualAudio.inf",
+            "MiSmartShare/Drivers/Camera/virtualcamera.inf",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let drivers_dir = base.join("drivers");
+        unpack(
+            &mut file,
+            &package.archives["main"],
+            "main.7z",
+            &drivers_dir,
+            &driver_members,
+        )
+        .unwrap();
+        for member in &driver_members {
+            assert!(drivers_dir.join(member).is_file(), "missing {member}");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
 }

@@ -81,7 +81,7 @@ pub fn install_from(
             .iter()
             .map(|name| format!("MiSmartShare/{name}"))
             .collect();
-        stage::unpack(file, archive, &staging.join("main.7z"), &staging, &members)?;
+        stage::unpack(file, archive, "main.7z", &staging, &members)?;
         let _verified: Vec<_> = members
             .iter()
             .filter(|name| {
